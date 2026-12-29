@@ -1,6 +1,6 @@
 ---
 name: pr-flow
-description: End-to-end pull-request workflow. Creates a PR with a Conventional-Commits title and a structured body, waits for CI to finish, fixes test failures in a loop, requests a GitHub Copilot review, addresses review comments (commits fixes, posts inline replies, resolves threads), and re-requests Copilot review until the PR is clean. Use this whenever the user asks to "submit", "open a PR", "ship", "create and merge", or otherwise drive a change through review.
+description: End-to-end pull-request workflow. Creates a PR with a Conventional-Commits title and a structured body, waits for CI with `gh event listen`, fixes failures, requests a GitHub Copilot review, addresses review comments (commits fixes, posts inline replies, resolves threads), and re-requests Copilot review until further rounds stop finding anything that matters. Use this whenever the user asks to "submit", "open a PR", "ship", "create and merge", or otherwise drive a change through review.
 license: MIT
 metadata:
   audience: maintainers
@@ -9,343 +9,118 @@ metadata:
 
 # pr-flow
 
-End-to-end PR creation + iteration. Stops only when CI is green AND
-Copilot review returns no actionable comments (or the user tells you
-to stop).
+Take the current branch from commits to a PR that is ready to merge: CI is
+green on the head commit, no Copilot thread is unresolved, and another Copilot
+review is not likely to find anything that matters. Then hand back to the user.
 
-Assumes `gh` is authenticated and the current branch already has the
-intended commits. If the working tree is dirty, refuse and ask the
-user to commit/stash first.
+If the working tree is dirty or you are on the default branch, ask the user
+what to do before you open anything.
 
----
+## Open the PR
 
-## 0. Pre-flight
+The repo's own conventions come first: its contributor and agent docs, PR
+template, commitlint config and recent history. Without other guidance:
 
-```bash
-git status --porcelain          # must be empty
-git rev-parse --abbrev-ref HEAD # must NOT be main / master
-gh auth status                  # must be logged in
-```
+- **Title**: Conventional Commits, for the net change in the branch. Squash
+  merges often use it as the commit subject.
+- **Body**: Summary (why, and the effect on users), Changes, Verification
+  (what you ran and the result), and Notes for follow-ups or breaking changes.
+  Leave out sections that have nothing to say. Link related issues.
 
-If any check fails, stop and ask.
+## Wait for events, do not poll
 
-Determine the base branch:
-
-```bash
-gh repo view --json defaultBranchRef -q .defaultBranchRef.name
-```
-
-Read recent history for context — title style, scope conventions,
-whether the repo uses scopes, etc.:
+`gh event listen` blocks until something happens on the PR, then exits:
 
 ```bash
-git log --oneline -20
-git log "$BASE..HEAD" --format='%h %s%n%b' # commits in this PR
+gh event listen --resource "$PR_URL" --timeout 30m \
+  --event com.github.pull_request.check_suite.status.changed.v1,com.github.pull_request.review.submitted.v1,com.github.pull_request.state.changed.v1
 ```
 
----
+`gh event listen --help` lists the other event types. These points are easy to
+get wrong:
 
-## 1. Create the PR
+- **Attach first, then read.** Past events are not replayed. Start the listener
+  in the background, wait for `Listening for events` on stderr, and only then
+  read the PR state. If you read first, you can miss the event and wait for
+  nothing. Do this each time you start the listener again.
+- **An event is only a cue.** It says that something changed, not that you are
+  done. Each check suite sends its own event, and a review can come from
+  anyone. Read the checks or reviews after each event, and listen again if work
+  is still pending.
+- **Use the default one-shot mode if a background command wakes you when it
+  exits.** With `--follow` the command does not exit, so it never wakes you.
+- **Exit code 8 is a timeout.** Read the state once before you decide what to
+  do. Some external checks report as commit statuses and send no check suite
+  event.
 
-### Title — Conventional Commits
+The command needs gh 2.105.0 or later, github.com, and an account with access
+to the Event Streams preview. If it is not available, tell the user once, then
+use `gh pr checks --watch` for CI and infrequent reads for reviews.
 
-`<type>(<scope>): <imperative summary, no trailing period>`
+## Get CI green
 
-- `type` ∈ `feat | fix | refactor | perf | docs | test | build | ci | chore | revert`
-- `scope` is optional; use it when the repo's recent history does
-  (e.g. `feat(api):`, `fix(loader):`). Match the repo's prevailing
-  scope vocabulary — read `git log` first.
-- Summary ≤ 72 chars, imperative mood ("add", not "added"), no period.
-- `!` after type/scope (or `BREAKING CHANGE:` footer) marks breaking.
+Read the logs of each failed check and fix the cause. Rerun a job without a
+change only when the failure is clearly flaky or caused by infrastructure. If
+a check needs a secret or permission that you do not have, or repeated fixes do
+not clear the same failure, stop and ask the user.
 
-If the branch is a single commit and that commit's subject is already
-a clean Conventional-Commits line, reuse it verbatim. If multiple
-commits, pick the type/scope that describes the **net** change.
+## Work through the Copilot review
 
-### Body — required sections
-
-```markdown
-## Summary
-
-<1-3 bullets describing the WHY and the user-visible effect>
-
-## Changes
-
-<bullet per file group / module — what changed and why>
-
-## Verification
-
-<commands run + their outcome: build/lint/test/typecheck/etc.>
-
-## Notes
-
-<deferred work, follow-ups, deviations from spec, breaking changes>
-```
-
-Drop sections that don't apply (e.g. "Notes" if there are none).
-Reference issues with `Closes #N` / `Refs #N` in a footer when
-relevant.
-
-### Open it
+Request a review, or request one again after fixes, with:
 
 ```bash
-git push -u origin "$(git rev-parse --abbrev-ref HEAD)"
-gh pr create --base "$BASE" --title "$TITLE" --body "$(cat <<'EOF'
-... body ...
-EOF
-)"
+gh pr edit "$PR_URL" --add-reviewer "@copilot"
 ```
 
-Capture the PR URL and number. Everything below uses `$PR`.
+Do not use the REST `requested_reviewers` endpoint for this. It silently does
+nothing after Copilot has reviewed the PR once.
 
----
+Copilot behaves differently from a human reviewer:
 
-## 2. CI loop — wait, diagnose, fix, repeat
+- It submits its reviews as `COMMENTED`, even when the text recommends
+  approval. Do not wait for `APPROVED`. Judge by the unresolved threads.
+- Its login changes with the API: `copilot-pull-request-reviewer[bot]` on REST
+  reviews, `Copilot` on REST inline comments, and
+  `copilot-pull-request-reviewer` in GraphQL. A filter that uses the wrong one
+  returns nothing, which looks the same as a clean review.
 
-```bash
-gh pr checks "$PR" --watch --interval 15 || true
-gh pr checks "$PR" --json name,state,conclusion,detailsUrl
-```
+Thread state is available only in GraphQL: read `reviewThreads` on the pull
+request, reply with `addPullRequestReviewThreadReply`, and close with
+`resolveReviewThread`.
 
-Classify each non-success check:
+Judge each finding on its merits. Fix it if it is right. If it is wrong, say
+why, with evidence. If it is valid but out of scope, open a follow-up issue and
+link it. Reply before you resolve, so that the reasoning stays on the record,
+and make sure a fix is pushed before you say that it is. Leave a thread open if
+it needs an answer from a person.
 
-- `IN_PROGRESS` / `QUEUED` — keep watching.
-- `SUCCESS` / `NEUTRAL` / `SKIPPED` — accept.
-- `FAILURE` / `CANCELLED` / `TIMED_OUT` / `ACTION_REQUIRED` — fix.
+After you push fixes, get CI green again and decide if another review is worth
+it. Copilot nearly always finds something, so a review with no findings is not
+the goal. As the rounds go on, its findings usually become more niche: unlikely
+edge cases, wording, style preferences, or comments on code that only exists
+because of an earlier review fix. When a round has only findings like these,
+deal with them, but do not request another review. Hand back, recommend that the
+user stops here, and say why, so that they can ask for one more round if they
+disagree.
 
-For every failed check:
+Judge this by the effect of the findings, not by the round number. Request
+another review if the last round found a real problem, such as a bug, a security
+issue or data loss, or if your fixes changed behaviour in a way that nobody has
+reviewed.
 
-```bash
-RUN_ID=$(gh run list --branch "$(git rev-parse --abbrev-ref HEAD)" \
-  --workflow "<workflow file or name>" --limit 1 --json databaseId \
-  -q '.[0].databaseId')
-gh run view "$RUN_ID" --log-failed | tail -200
-```
+If Copilot repeats a finding that you have already dealt with, or still finds
+real problems after about five rounds, stop and ask the user.
 
-Categorise:
+## Boundaries
 
-| Symptom                                  | Action                                  |
-| ---------------------------------------- | --------------------------------------- |
-| Linter / formatter / type error          | Fix in code, commit, push.              |
-| Flaky / infra failure (network, runner)  | `gh run rerun "$RUN_ID" --failed` once. |
-| Real test failure                        | Reproduce locally, fix, commit, push.   |
-| Required check blocked on missing secret | Stop; surface to user.                  |
+- Do not merge unless the user asked for it. If they asked to merge on green or
+  to skip the Copilot review, do that instead of the full loop.
+- Add new commits to the PR branch. Do not amend pushed commits or force-push
+  unless the user asks, because this breaks review history and other checkouts.
+- Do not bypass branch protection or hooks (`--admin`, `--no-verify`).
 
-Each fix gets its own commit:
+## Hand back
 
-```
-fix(<scope>): <what + why, e.g. "satisfy tflint terraform_unused_declarations">
-```
-
-**Never** rewrite history on a PR branch unless the user explicitly
-asks (no `--amend`, no `--force-with-lease`). Stack new fix commits.
-
-After every push, loop back to `gh pr checks --watch`. Bail out of
-the loop only when:
-
-- All required checks succeed, OR
-- The same failure has occurred 3 times after 3 different fix
-  attempts — stop and ask the user.
-
----
-
-## 3. Request Copilot review
-
-```bash
-gh api -X POST .../requested_reviewers \
-  -f 'reviewers[]=copilot-pull-request-reviewer[bot]'
-```
-
-Reviewer-name confusion (all three strings refer to the same actor
-in different surfaces — use the one each surface expects):
-
-| Surface                           | Login string                         |
-| --------------------------------- | ------------------------------------ |
-| Display login on submitted review | `copilot-pull-request-reviewer[bot]` |
-| REST inline comments (`pulls/{n}/comments`) | `Copilot`                  |
-| GraphQL thread comment author     | `copilot-pull-request-reviewer`      |
-| GraphQL `botLogins` argument      | `copilot-pull-request-reviewer`      |
-| `requested_reviewers[].login`     | `Copilot`                            |
-| `gh pr create --reviewer ...`     | `Copilot` (works on create only)     |
-
----
-
-## 4. Wait for Copilot's review
-
-Poll until the review is submitted (Copilot usually finishes in 1-3
-minutes; cap at 10):
-
-```bash
-# NOTE: filtering uses the SUBMITTED-review login, which is the bot
-# user with the [bot] suffix — NOT the "Copilot" alias used to request.
-COPILOT_BOT_LOGIN='copilot-pull-request-reviewer[bot]'
-
-for i in $(seq 1 40); do
-  state=$(gh api "repos/$OWNER/$REPO/pulls/$NUMBER/reviews" \
-    | jq -r --arg u "$COPILOT_BOT_LOGIN" \
-      '[.[] | select(.user.login==$u)][-1].state // "PENDING"')
-  [[ "$state" != "PENDING" ]] && break
-  sleep 15
-done
-```
-
-`gh api --jq` does not accept `--arg`; pipe into `jq --arg` instead.
-Copilot submits its review as `COMMENTED` even when the overview says
-"Approval recommended" — never wait for `APPROVED`. Treat "no open
-Copilot findings" as clean.
-
-Fetch comments + threads:
-
-```bash
-# Inline review comments. NOTE: these are authored by "Copilot" (no
-# [bot] suffix), not by the submitted-review login. Match both.
-gh api "repos/$OWNER/$REPO/pulls/$NUMBER/comments" \
-  | jq --arg u "$COPILOT_BOT_LOGIN" \
-    '.[] | select(.user.login=="Copilot" or .user.login==$u)
-         | {id, path, line, body, in_reply_to_id}'
-
-# Top-level review summary (overview body linking the inline findings)
-gh api "repos/$OWNER/$REPO/pulls/$NUMBER/reviews" \
-  | jq --arg u "$COPILOT_BOT_LOGIN" \
-    '.[] | select(.user.login==$u) | {id, state, body}'
-
-# Thread IDs (needed for resolve). Copilot's comment author.login here
-# is "copilot-pull-request-reviewer" (no [bot] suffix).
-gh api graphql -f query='
-query($owner:String!,$repo:String!,$num:Int!){
-  repository(owner:$owner,name:$repo){
-    pullRequest(number:$num){
-      reviewThreads(first:100){
-        nodes{ id isResolved comments(first:10){ nodes{ id databaseId body author{login} path line }}}
-      }
-    }
-  }
-}' -F owner="$OWNER" -F repo="$REPO" -F num="$NUMBER"
-```
-
----
-
-## 5. Triage and act
-
-For each unresolved Copilot thread, decide:
-
-| Verdict      | Action                                                                                   |
-| ------------ | ---------------------------------------------------------------------------------------- |
-| **Accept**   | Make the change. Commit. Reply explaining what was done. Resolve thread.                 |
-| **Reject**   | Do not change code. Reply with concrete reason (factual, not defensive). Resolve thread. |
-| **Defer**    | Open a follow-up issue. Reply linking to it. Resolve thread.                             |
-| **Question** | Reply asking for clarification. Do **not** resolve. Surface to user if it blocks merge.  |
-
-Be honest: if Copilot is wrong, say so and explain why (cite line
-numbers, prior decisions, PLAN/ADR references). If it's right, fix
-it without hedging.
-
-### Commit fixes
-
-Group by topic, one commit per logical change:
-
-```
-fix(<scope>): <what>
-
-Addresses Copilot review thread on <file>:<line>.
-```
-
-Push after each commit (or batch then push — either is fine).
-
-### Reply + resolve via GraphQL
-
-```bash
-# Reply to a thread (creates a child review comment)
-gh api graphql -f query='
-mutation($threadId:ID!,$body:String!){
-  addPullRequestReviewThreadReply(input:{pullRequestReviewThreadId:$threadId,body:$body}){
-    comment{ id url }
-  }
-}' -F threadId="$THREAD_ID" -F body="$REPLY"
-
-# Resolve
-gh api graphql -f query='
-mutation($threadId:ID!){
-  resolveReviewThread(input:{threadId:$threadId}){ thread{ id isResolved } }
-}' -F threadId="$THREAD_ID"
-```
-
-If `addPullRequestReviewThreadReply` returns EOF / 502, retry up to
-3× with backoff before surfacing.
-
----
-
-## 6. Re-request Copilot
-
-After all threads handled and fixes pushed:
-
-```bash
-# Wait for the new commit's CI to go green first (loop §2 again).
-# Then re-request — MUST use the GraphQL botLogins path from §3,
-# the REST POST silently no-ops once Copilot has reviewed.
-gh api graphql -f query='
-mutation($prId:ID!,$logins:[String!]){
-  requestReviewsByLogin(input:{
-    pullRequestId:$prId,botLogins:$logins,union:true
-  }){ pullRequest{ reviewRequests(first:10){ nodes{
-    requestedReviewer{ __typename ... on Bot{login} }
-  }}}}
-}' -F prId="$PR_ID" -f 'logins[]=copilot-pull-request-reviewer'
-
-# Verify a new review_requested event landed:
-gh api "repos/$OWNER/$REPO/issues/$NUMBER/timeline" \
-  --jq '[.[] | select(.event=="review_requested")] | last'
-```
-
-Loop back to §4. Exit conditions:
-
-- New review is `COMMENTED` with no open findings (no unresolved
-  Copilot threads; only praise / nits already dismissed) → done.
-- Same comment re-emerges after a fix the bot keeps rejecting → stop
-  and surface to the user; the bot is in a loop and a human has to
-  break it.
-- 5 review rounds elapsed → stop and surface.
-
----
-
-## 7. Hand back to the user
-
-When done, report:
-
-- PR URL.
-- Final commit SHA.
-- CI status.
-- Round count + summary of Copilot threads (accepted / rejected /
-  deferred).
-- Any open questions or deferred follow-ups.
-
-Do **not** merge. Merging is the user's call unless they explicitly
-delegated it.
-
----
-
-## Hard rules
-
-- Never `git push --force` or `--force-with-lease` on a PR branch
-  unless the user explicitly says so.
-- Never `git commit --amend` after a commit has been pushed.
-- Never bypass branch protection (`--admin`, `--no-verify`).
-- Never resolve a thread you haven't replied to.
-- Never claim a fix landed without verifying the new commit is on
-  origin and CI re-ran.
-- If a check requires a secret you don't have access to, stop and
-  ask — don't paper over it.
-- If the user says to skip re-review or merge once CI is green,
-  honour it and do not re-request Copilot.
-
-## Repo conventions to honour
-
-Before opening the PR, check for and respect:
-
-- `CONTRIBUTING.md` / `AGENTS.md` / `CLAUDE.md` — workflow rules.
-- `.github/PULL_REQUEST_TEMPLATE.md` — body skeleton.
-- `commitlint.config.*` / `.commitlintrc.*` — strict commit format.
-- `CODEOWNERS` — additional reviewers may be auto-added; don't
-  remove them.
-- Repo-side STATUS / changelog files that may need updating in the
-  same PR (e.g. this repo's `STATUS.md`).
+Report the PR URL, the head commit, the CI status, what Copilot raised and how
+you handled it, and anything that is still open. If the head commit has changes
+that Copilot has not reviewed, say so.
