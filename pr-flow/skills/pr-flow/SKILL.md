@@ -1,6 +1,6 @@
 ---
 name: pr-flow
-description: End-to-end pull-request workflow. Creates a PR with a Conventional-Commits title and a structured body, waits for CI with `gh event listen`, fixes failures, requests a GitHub Copilot review, addresses review comments (commits fixes, posts inline replies, resolves threads), and re-requests Copilot review until the PR is clean. Use this whenever the user asks to "submit", "open a PR", "ship", "create and merge", or otherwise drive a change through review.
+description: End-to-end pull-request workflow. Creates a PR with a Conventional-Commits title and a structured body, waits for CI with `gh event listen`, fixes failures, requests a GitHub Copilot review, addresses review comments (commits fixes, posts inline replies, resolves threads), and re-requests Copilot review until further rounds stop finding anything that matters. Use this whenever the user asks to "submit", "open a PR", "ship", "create and merge", or otherwise drive a change through review.
 license: MIT
 metadata:
   audience: maintainers
@@ -10,8 +10,8 @@ metadata:
 # pr-flow
 
 Take the current branch from commits to a PR that is ready to merge: CI is
-green on the head commit, Copilot has reviewed that commit, and no Copilot
-thread is unresolved. Then hand back to the user.
+green on the head commit, no Copilot thread is unresolved, and another Copilot
+review is not likely to find anything that matters. Then hand back to the user.
 
 If the working tree is dirty or you are on the default branch, ask the user
 what to do before you open anything.
@@ -94,9 +94,22 @@ link it. Reply before you resolve, so that the reasoning stays on the record,
 and make sure a fix is pushed before you say that it is. Leave a thread open if
 it needs an answer from a person.
 
-After you push fixes, get CI green again and request another review. If Copilot
-repeats a finding that you have already dealt with, or the review is still not
-clean after about five rounds, stop and ask the user.
+After you push fixes, get CI green again and decide if another review is worth
+it. Copilot nearly always finds something, so a review with no findings is not
+the goal. As the rounds go on, its findings usually become more niche: unlikely
+edge cases, wording, style preferences, or comments on code that only exists
+because of an earlier review fix. When a round has only findings like these,
+deal with them, but do not request another review. Hand back, recommend that the
+user stops here, and say why, so that they can ask for one more round if they
+disagree.
+
+Judge this by the effect of the findings, not by the round number. Request
+another review if the last round found a real problem, such as a bug, a security
+issue or data loss, or if your fixes changed behaviour in a way that nobody has
+reviewed.
+
+If Copilot repeats a finding that you have already dealt with, or still finds
+real problems after about five rounds, stop and ask the user.
 
 ## Boundaries
 
@@ -109,4 +122,5 @@ clean after about five rounds, stop and ask the user.
 ## Hand back
 
 Report the PR URL, the head commit, the CI status, what Copilot raised and how
-you handled it, and anything that is still open.
+you handled it, and anything that is still open. If the head commit has changes
+that Copilot has not reviewed, say so.
